@@ -41,7 +41,7 @@
         <button id="themeToggleBtn" type="button" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">
           Tema
         </button>
-        <div id="sessionBadge" class="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs">
+        <div id="sessionBadge" class="hidden items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs">
           <span id="sessionUserLabel" class="text-slate-300 font-medium">-</span>
           <span id="sessionRoleTag" class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-semibold">ADMIN</span>
         </div>
@@ -72,15 +72,16 @@
       <form id="loginForm" class="space-y-4">
         <div>
           <label class="block text-xs text-slate-400 mb-1">Email</label>
-          <input id="loginEmail" type="email" required value="sass8727@gmail.com" class="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white focus:outline-none focus:border-amber-500" />
+          <input id="loginEmail" type="email" required placeholder="nama@brand.com" autocomplete="username" class="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white focus:outline-none focus:border-amber-500" />
         </div>
         <div>
           <label class="block text-xs text-slate-400 mb-1">PIN (min. 4 digit)</label>
-          <input id="loginPin" type="password" required value="2026" class="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white focus:outline-none focus:border-amber-500" />
+          <input id="loginPin" type="password" required minlength="4" placeholder="••••" autocomplete="current-password" class="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white focus:outline-none focus:border-amber-500" />
         </div>
         <button type="submit" class="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm">
           Masuk ke Command Center
         </button>
+        <p id="setupHintText" class="text-[11px] text-slate-400 text-center">Belum ada Admin terdaftar — silakan daftar lewat tab <strong class="text-amber-300">Daftar Akses</strong> untuk menjadi Owner Admin pertama.</p>
       </form>
 
       <!-- Register Form -->
@@ -322,8 +323,7 @@
  * ============================================================================
  */
 
-const ADMIN_EMAIL_DEFAULT = 'sass8727@gmail.com';
-const ADMIN_PIN_DEFAULT = '2026';
+// Akun pendaftar pertama pada sheet WEB_USERS otomatis menjadi Owner ADMIN (APPROVED).
 
 const SHEETS = {
   USERS: 'WEB_USERS',
@@ -372,6 +372,8 @@ function doPost(e) {
         return jsonOut_(handleApproveUser_(body));
       case 'update_permissions':
         return jsonOut_(handleUpdatePermissions_(body));
+      case 'reset_pin':
+        return jsonOut_(handleResetPin_(body));
       case 'add_customers':
         return jsonOut_(handleAddCustomers_(body));
       default:
@@ -426,24 +428,7 @@ function ensureCoreSheets_() {
     }
   });
 
-  const userSheet = ss.getSheetByName(SHEETS.USERS);
-  if (userSheet.getLastRow() < 2) {
-    const defaultAdminPerms = JSON.stringify({
-      canEditLogo: true,
-      canCreateWorkbook: true,
-      canEditRules: true
-    });
-    userSheet.appendRow([
-      ADMIN_EMAIL_DEFAULT,
-      'Owner Admin',
-      ADMIN_PIN_DEFAULT,
-      'ADMIN',
-      'APPROVED',
-      defaultAdminPerms,
-      new Date().toISOString(),
-      new Date().toISOString()
-    ]);
-  }
+  // Tidak ada akun admin hardcode; pendaftar pertama otomatis menjadi ADMIN (APPROVED).
 }
 
 function normalizePhone_(raw) {
@@ -518,7 +503,10 @@ function handleRegister_(body) {
     }
   }
 
-  const isOwner = email === ADMIN_EMAIL_DEFAULT;
+  const hasExistingAdmin = rows.slice(1).some(function(r) {
+    return String(r[3] || '').trim().toUpperCase() === 'ADMIN' && String(r[4] || '').trim().toUpperCase() === 'APPROVED';
+  });
+  const isOwner = !hasExistingAdmin;
   const role = isOwner ? 'ADMIN' : 'STAFF';
   const status = isOwner ? 'APPROVED' : 'PENDING';
   const perms = isOwner
@@ -536,24 +524,53 @@ function handleRegister_(body) {
 function handleApproveUser_(body) {
   const adminEmail = String(body.adminEmail || '').trim().toLowerCase();
   const targetEmail = String(body.targetEmail || '').trim().toLowerCase();
-  const status = String(body.status || 'APPROVED').trim().toUpperCase();
+  const status = body.status ? String(body.status).trim().toUpperCase() : null;
   const role = body.role ? String(body.role).trim().toUpperCase() : null;
+  const demoteSelf = Boolean(body.demoteSelf);
 
   if (!isVerifiedAdmin_(adminEmail)) {
-    return { ok: false, error: 'Hanya Admin terverifikasi yang dapat mengubah status user' };
+    return { ok: false, error: 'Hanya Admin terverifikasi yang dapat mengubah status atau role user' };
   }
 
   const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
   const rows = sh.getDataRange().getValues();
+  let updated = false;
+  const nowIso = new Date().toISOString();
+
   for (let i = 1; i < rows.length; i++) {
-    if (String(rows[i][0] || '').trim().toLowerCase() === targetEmail) {
-      if (role) sh.getRange(i + 1, 4).setValue(role);
-      sh.getRange(i + 1, 5).setValue(status);
-      sh.getRange(i + 1, 8).setValue(new Date().toISOString());
-      return { ok: true };
+    const rowEmail = String(rows[i][0] || '').trim().toLowerCase();
+    if (rowEmail === targetEmail) {
+      const nextRole = role || String(rows[i][3] || 'STAFF').trim().toUpperCase();
+      const nextStatus = status || String(rows[i][4] || 'APPROVED').trim().toUpperCase();
+      sh.getRange(i + 1, 4).setValue(nextRole);
+      sh.getRange(i + 1, 5).setValue(nextStatus);
+      if (nextRole === 'ADMIN') {
+        sh.getRange(i + 1, 6).setValue(JSON.stringify({
+          canEditLogo: true,
+          canCreateWorkbook: true,
+          canEditRules: true
+        }));
+      }
+      sh.getRange(i + 1, 8).setValue(nowIso);
+      updated = true;
     }
   }
-  return { ok: false, error: 'Target user tidak ditemukan' };
+
+  if (!updated) {
+    return { ok: false, error: 'Target user tidak ditemukan' };
+  }
+
+  if (demoteSelf && adminEmail && adminEmail !== targetEmail) {
+    for (let i = 1; i < rows.length; i++) {
+      const rowEmail = String(rows[i][0] || '').trim().toLowerCase();
+      if (rowEmail === adminEmail) {
+        sh.getRange(i + 1, 4).setValue('STAFF');
+        sh.getRange(i + 1, 8).setValue(nowIso);
+      }
+    }
+  }
+
+  return { ok: true };
 }
 
 function handleUpdatePermissions_(body) {
@@ -578,7 +595,6 @@ function handleUpdatePermissions_(body) {
 
 function isVerifiedAdmin_(email) {
   if (!email) return false;
-  if (email === ADMIN_EMAIL_DEFAULT) return true;
   const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
   const rows = sh.getDataRange().getValues();
   for (let i = 1; i < rows.length; i++) {
@@ -591,6 +607,77 @@ function isVerifiedAdmin_(email) {
     }
   }
   return false;
+}
+
+function handleResetPin_(body) {
+  const adminEmail = String(body.adminEmail || '').trim().toLowerCase();
+  const targetEmail = String(body.targetEmail || '').trim().toLowerCase();
+  const newPin = String(body.newPin || '').trim();
+
+  if (!isVerifiedAdmin_(adminEmail)) {
+    return { ok: false, error: 'Hanya Admin terverifikasi yang dapat mereset PIN' };
+  }
+  if (!targetEmail || newPin.length < 4) {
+    return { ok: false, error: 'Email target dan PIN baru (minimal 4 digit) wajib diisi' };
+  }
+
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
+  const rows = sh.getDataRange().getValues();
+  const nowIso = new Date().toISOString();
+
+  for (let i = 1; i < rows.length; i++) {
+    if (String(rows[i][0] || '').trim().toLowerCase() === targetEmail) {
+      sh.getRange(i + 1, 3).setValue(newPin);
+      sh.getRange(i + 1, 8).setValue(nowIso);
+      return { ok: true, targetEmail: targetEmail, updated_at: nowIso };
+    }
+  }
+  return { ok: false, error: 'User target tidak ditemukan di WEB_USERS' };
+}
+
+function resetUserPinFromSheet(emailInput, newPinInput) {
+  ensureCoreSheets_();
+  const email = String(emailInput || '').trim().toLowerCase();
+  const newPin = String(newPinInput || '').trim();
+  if (!email || newPin.length < 4) {
+    throw new Error('Format reset: email wajib diisi dan PIN minimal 4 digit.');
+  }
+
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
+  const rows = sh.getDataRange().getValues();
+  for (let i = 1; i < rows.length; i++) {
+    if (String(rows[i][0] || '').trim().toLowerCase() === email) {
+      sh.getRange(i + 1, 3).setValue(newPin);
+      sh.getRange(i + 1, 8).setValue(new Date().toISOString());
+      return true;
+    }
+  }
+  throw new Error('Email tidak ditemukan pada sheet WEB_USERS: ' + email);
+}
+
+function promptResetUserPin() {
+  const ui = SpreadsheetApp.getUi();
+  const rEmail = ui.prompt('Reset PIN Operator / Admin', 'Masukkan email user yang PIN-nya akan direset:', ui.ButtonSet.OK_CANCEL);
+  if (rEmail.getSelectedButton() !== ui.Button.OK) return;
+  const email = String(rEmail.getResponseText() || '').trim().toLowerCase();
+
+  const rPin = ui.prompt('PIN Baru', 'Masukkan PIN baru (minimal 4 digit) untuk ' + email + ':', ui.ButtonSet.OK_CANCEL);
+  if (rPin.getSelectedButton() !== ui.Button.OK) return;
+  const newPin = String(rPin.getResponseText() || '').trim();
+
+  try {
+    resetUserPinFromSheet(email, newPin);
+    ui.alert('Berhasil', 'PIN untuk ' + email + ' berhasil diperbarui.', ui.ButtonSet.OK);
+  } catch (err) {
+    ui.alert('Gagal Reset PIN', String(err && err.message ? err.message : err), ui.ButtonSet.OK);
+  }
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('WABA COEX Admin')
+    .addItem('Reset PIN Operator / Admin', 'promptResetUserPin')
+    .addToUi();
 }
 
 function handleAddCustomers_(body) {
@@ -765,9 +852,8 @@ function handleSync_() {
 }
   </script>
   <script>
-    const ADMIN_EMAIL = 'sass8727@gmail.com';
     const DEFAULT_LOGO_URI = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%23111827'/%3E%3Cpolygon points='64,18 104,41 104,87 64,110 24,87 24,41' fill='none' stroke='%23F59E0B' stroke-width='6'/%3E%3Cpath d='M44 50 L53 78 L64 56 L75 78 L84 50' fill='none' stroke='%23FBBF24' stroke-width='6.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='64' cy='40' r='5' fill='%23F59E0B'/%3E%3C/svg%3E";
-    const STORAGE_KEY = 'waba_coex_v21_waba2_state_v3';
+    const STORAGE_KEY = 'waba_coex_v21_waba2_state_v4';
 
     const DEFAULT_STATE = {
       brand: {
@@ -777,16 +863,7 @@ function handleSync_() {
       },
       gasUrl: '',
       currentUser: null,
-      users: [
-        {
-          email: ADMIN_EMAIL,
-          nama: 'Owner Admin',
-          pin: '2026',
-          role: 'ADMIN',
-          status: 'APPROVED',
-          permissions: { canEditLogo: true, canCreateWorkbook: true, canEditRules: true }
-        }
-      ],
+      users: [],
       rawOrders: [],
       customers: [],
       rules: { h30Days: 30, retryCooldownHours: 24, vipMinAmount: 1000000 },
@@ -1049,7 +1126,7 @@ function handleSync_() {
 
       const rulesData = [
         ['version_id', 'label', 'created_by', 'created_at', 'rules_json'],
-        ['v2.1-live', 'Active Rule Config', state.currentUser?.email || ADMIN_EMAIL, nowIso, JSON.stringify(state.rules)]
+        ['v2.1-live', 'Active Rule Config', state.currentUser?.email || '', nowIso, JSON.stringify(state.rules)]
       ];
       XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rulesData), 'SEGMENT_RULES_CONFIG');
 
@@ -1083,8 +1160,14 @@ function handleSync_() {
       const isLoggedIn = Boolean(state.currentUser);
       document.getElementById('authGate').classList.toggle('hidden', isLoggedIn);
       document.getElementById('appWorkspace').classList.toggle('hidden', !isLoggedIn);
-      document.getElementById('sessionBadge').classList.toggle('hidden', !isLoggedIn);
+      const sessionBadgeEl = document.getElementById('sessionBadge');
+      sessionBadgeEl.classList.toggle('hidden', !isLoggedIn);
+      sessionBadgeEl.classList.toggle('flex', isLoggedIn);
       document.getElementById('logoutBtn').classList.toggle('hidden', !isLoggedIn);
+
+      const hasAdmin = state.users.some(u => u.role === 'ADMIN' && u.status === 'APPROVED');
+      const setupHintEl = document.getElementById('setupHintText');
+      if (setupHintEl) setupHintEl.classList.toggle('hidden', hasAdmin);
 
       if (isLoggedIn) {
         document.getElementById('sessionUserLabel').textContent = state.currentUser.email;
@@ -1146,25 +1229,33 @@ function handleSync_() {
       `).join('') || '<tr><td colspan="7" class="py-4 text-center text-slate-500">Belum ada data di CUSTOMER DB</td></tr>';
 
       const isAdmin = state.currentUser && state.currentUser.role === 'ADMIN';
-      document.getElementById('usersTbody').innerHTML = state.users.map((u, idx) => `
+      const adminCount = state.users.filter(u => u.role === 'ADMIN' && u.status === 'APPROVED').length;
+      document.getElementById('usersTbody').innerHTML = state.users.map((u, idx) => {
+        const isSelf = u.email === state.currentUser?.email;
+        const canDemoteSelf = isAdmin && isSelf && adminCount > 1;
+        return `
         <tr>
           <td class="py-2 px-2">${escapeHtml(u.email)}</td>
           <td class="py-2 px-2">${escapeHtml(u.nama)}</td>
-          <td class="py-2 px-2">${escapeHtml(u.role)}</td>
-          <td class="py-2 px-2 font-semibold ${u.status === 'APPROVED' ? 'text-emerald-400' : 'text-amber-300'}">${escapeHtml(u.status)}</td>
+          <td class="py-2 px-2 font-semibold ${u.role === 'ADMIN' ? 'text-amber-300' : 'text-slate-300'}">${escapeHtml(u.role)}</td>
+          <td class="py-2 px-2 font-semibold ${u.status === 'APPROVED' ? 'text-emerald-400' : (u.status === 'REJECTED' ? 'text-rose-400' : 'text-amber-300')}">${escapeHtml(u.status)}</td>
           <td class="py-2 px-2 text-[11px] text-slate-400">
             Logo:${u.permissions?.canEditLogo ? 'Y' : 'N'} | WB:${u.permissions?.canCreateWorkbook ? 'Y' : 'N'} | Rule:${u.permissions?.canEditRules ? 'Y' : 'N'}
           </td>
           <td class="py-2 px-2">
-            ${isAdmin && u.email !== ADMIN_EMAIL ? `
-              <button onclick="approveStaff(${idx}, 'APPROVED')" class="px-2 py-1 rounded bg-emerald-500/20 text-emerald-300 mr-1 mb-1">Approve</button>
+            ${isAdmin && !isSelf ? `
+              ${u.status !== 'APPROVED' ? `<button onclick="approveStaff(${idx}, 'APPROVED')" class="px-2 py-1 rounded bg-emerald-500/20 text-emerald-300 mr-1 mb-1">Approve</button>` : ''}
+              ${u.status === 'APPROVED' ? `<button onclick="setUserStatus(${idx}, 'REJECTED')" class="px-2 py-1 rounded bg-rose-500/20 text-rose-300 mr-1 mb-1">Cabut Akses</button>` : ''}
+              ${u.role !== 'ADMIN' ? `<button onclick="promoteToAdmin(${idx}, false)" class="px-2 py-1 rounded bg-amber-500/20 text-amber-300 mr-1 mb-1">Jadikan Admin</button>` : `<button onclick="demoteToStaff(${idx})" class="px-2 py-1 rounded bg-slate-800 text-slate-200 mr-1 mb-1">Turunkan Staff</button>`}
+              ${u.role !== 'ADMIN' ? `<button onclick="promoteToAdmin(${idx}, true)" class="px-2 py-1 rounded bg-indigo-500/20 text-indigo-300 mr-1 mb-1">Alihkan Admin</button>` : ''}
+              <button onclick="resetPinForUser(${idx})" class="px-2 py-1 rounded bg-cyan-500/20 text-cyan-300 mr-1 mb-1">Reset PIN</button>
               <button onclick="togglePerm(${idx}, 'canEditLogo')" class="px-2 py-1 rounded bg-slate-800 text-slate-200 mr-1 mb-1">Toggle Logo</button>
               <button onclick="togglePerm(${idx}, 'canCreateWorkbook')" class="px-2 py-1 rounded bg-slate-800 text-slate-200 mr-1 mb-1">Toggle WB</button>
               <button onclick="togglePerm(${idx}, 'canEditRules')" class="px-2 py-1 rounded bg-slate-800 text-slate-200 mb-1">Toggle Rule</button>
-            ` : '<span class="text-slate-500">-</span>'}
+            ` : (canDemoteSelf ? `<button onclick="demoteToStaff(${idx})" class="px-2 py-1 rounded bg-slate-800 text-slate-200 mb-1">Turunkan Diri ke Staff</button>` : '<span class="text-slate-500">-</span>')}
           </td>
-        </tr>
-      `).join('');
+        </tr>`;
+      }).join('');
 
       document.getElementById('gasUrlInput').value = state.gasUrl || '';
       document.getElementById('brandNameInput').value = state.brand.name || '';
@@ -1183,10 +1274,106 @@ function handleSync_() {
       saveState();
       await pushToGas({
         action: 'approve_user',
-        adminEmail: state.currentUser?.email || ADMIN_EMAIL,
+        adminEmail: state.currentUser?.email || '',
         targetEmail: target.email,
         status: status
       });
+    };
+
+    window.setUserStatus = async function(idx, status) {
+      if (!state.users[idx]) return;
+      const target = state.users[idx];
+      if (target.role === 'ADMIN' && target.status === 'APPROVED') {
+        const activeAdmins = state.users.filter(u => u.role === 'ADMIN' && u.status === 'APPROVED').length;
+        if (activeAdmins <= 1) {
+          alert('Minimal harus ada 1 ADMIN berstatus APPROVED agar sistem tetap memiliki pengelola.');
+          return;
+        }
+      }
+      target.status = status;
+      saveState();
+      await pushToGas({
+        action: 'approve_user',
+        adminEmail: state.currentUser?.email || '',
+        targetEmail: target.email,
+        status: status
+      });
+    };
+
+    window.promoteToAdmin = async function(idx, transferSelf) {
+      if (!state.users[idx]) return;
+      const target = state.users[idx];
+      target.role = 'ADMIN';
+      target.status = 'APPROVED';
+      target.permissions = { canEditLogo: true, canCreateWorkbook: true, canEditRules: true };
+
+      if (transferSelf && state.currentUser && state.currentUser.email !== target.email) {
+        const selfIdx = state.users.findIndex(u => u.email === state.currentUser.email);
+        if (selfIdx >= 0) {
+          state.users[selfIdx].role = 'STAFF';
+          state.currentUser = { ...state.users[selfIdx] };
+        }
+      }
+
+      saveState();
+      await pushToGas({
+        action: 'approve_user',
+        adminEmail: state.currentUser?.email || target.email,
+        targetEmail: target.email,
+        role: 'ADMIN',
+        status: 'APPROVED',
+        demoteSelf: Boolean(transferSelf)
+      });
+    };
+
+    window.demoteToStaff = async function(idx) {
+      if (!state.users[idx]) return;
+      const target = state.users[idx];
+      const activeAdmins = state.users.filter(u => u.role === 'ADMIN' && u.status === 'APPROVED').length;
+      if (target.role === 'ADMIN' && activeAdmins <= 1) {
+        alert('Tidak bisa menurunkan satu-satunya ADMIN aktif. Angkat user lain menjadi ADMIN terlebih dahulu.');
+        return;
+      }
+      target.role = 'STAFF';
+      if (state.currentUser && state.currentUser.email === target.email) {
+        state.currentUser = { ...target };
+      }
+      saveState();
+      await pushToGas({
+        action: 'approve_user',
+        adminEmail: state.currentUser?.email || '',
+        targetEmail: target.email,
+        role: 'STAFF',
+        status: target.status
+      });
+    };
+
+    window.resetPinForUser = async function(idx) {
+      if (!state.users[idx]) return;
+      if (!state.currentUser || state.currentUser.role !== 'ADMIN') {
+        alert('Hanya ADMIN yang dapat mereset PIN user.');
+        return;
+      }
+      const target = state.users[idx];
+      const inputPin = prompt(`Masukkan PIN baru (minimal 4 digit) untuk ${target.email}:`);
+      if (inputPin === null) return;
+      const cleanPin = String(inputPin).trim();
+      if (cleanPin.length < 4) {
+        alert('PIN baru wajib minimal 4 digit.');
+        return;
+      }
+      target.pin = cleanPin;
+      if (state.currentUser && state.currentUser.email === target.email) {
+        state.currentUser.pin = cleanPin;
+      }
+      saveState();
+      await pushToGas({
+        action: 'reset_pin',
+        adminEmail: state.currentUser?.email || '',
+        targetEmail: target.email,
+        newPin: cleanPin
+      });
+      alert(`PIN untuk ${target.email} berhasil diperbarui.`);
     };
 
     window.togglePerm = async function(idx, key) {
@@ -1197,7 +1384,7 @@ function handleSync_() {
       saveState();
       await pushToGas({
         action: 'update_permissions',
-        adminEmail: state.currentUser?.email || ADMIN_EMAIL,
+        adminEmail: state.currentUser?.email || '',
         targetEmail: target.email,
         permissions: target.permissions
       });
@@ -1268,16 +1455,27 @@ function handleSync_() {
         document.getElementById('authMsg').textContent = 'Email sudah terdaftar.';
         return;
       }
+      const hasAdmin = state.users.some(u => u.role === 'ADMIN' && u.status === 'APPROVED');
+      const isFirstAdmin = !hasAdmin;
       const newUser = {
         email, nama, pin,
-        role: 'STAFF',
-        status: 'PENDING',
-        permissions: { canEditLogo: false, canCreateWorkbook: false, canEditRules: false }
+        role: isFirstAdmin ? 'ADMIN' : 'STAFF',
+        status: isFirstAdmin ? 'APPROVED' : 'PENDING',
+        permissions: isFirstAdmin
+          ? { canEditLogo: true, canCreateWorkbook: true, canEditRules: true }
+          : { canEditLogo: false, canCreateWorkbook: false, canEditRules: false }
       };
       state.users.push(newUser);
+      if (isFirstAdmin) {
+        state.currentUser = newUser;
+      }
       saveState();
       await pushToGas({ action: 'register', nama, email, pin });
-      document.getElementById('authMsg').textContent = 'Pendaftaran tersimpan dengan status PENDING. Minta Admin menyetujui.';
+      if (!isFirstAdmin) {
+        document.getElementById('authMsg').textContent = 'Pendaftaran tersimpan dengan status PENDING. Minta Admin menyetujui.';
+      } else {
+        e.target.reset();
+      }
     });
 
     document.getElementById('logoutBtn').addEventListener('click', () => {
@@ -1486,6 +1684,9 @@ function handleSync_() {
       triggerDownload('Code.gs', gsContent.trim() + '\n', 'text/plain;charset=utf-8');
     });
 
+    if (!state.currentUser && !state.users.some(u => u.role === 'ADMIN' && u.status === 'APPROVED')) {
+      document.getElementById('tabRegisterBtn').click();
+    }
     renderAll();
   </script>
 </body>

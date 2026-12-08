@@ -7,8 +7,7 @@
  * ============================================================================
  */
 
-const ADMIN_EMAIL_DEFAULT = 'sass8727@gmail.com';
-const ADMIN_PIN_DEFAULT = '2026';
+// Akun pendaftar pertama pada sheet WEB_USERS otomatis menjadi Owner ADMIN (APPROVED).
 
 const SHEETS = {
   USERS: 'WEB_USERS',
@@ -57,6 +56,8 @@ function doPost(e) {
         return jsonOut_(handleApproveUser_(body));
       case 'update_permissions':
         return jsonOut_(handleUpdatePermissions_(body));
+      case 'reset_pin':
+        return jsonOut_(handleResetPin_(body));
       case 'add_customers':
         return jsonOut_(handleAddCustomers_(body));
       default:
@@ -111,24 +112,7 @@ function ensureCoreSheets_() {
     }
   });
 
-  const userSheet = ss.getSheetByName(SHEETS.USERS);
-  if (userSheet.getLastRow() < 2) {
-    const defaultAdminPerms = JSON.stringify({
-      canEditLogo: true,
-      canCreateWorkbook: true,
-      canEditRules: true
-    });
-    userSheet.appendRow([
-      ADMIN_EMAIL_DEFAULT,
-      'Owner Admin',
-      ADMIN_PIN_DEFAULT,
-      'ADMIN',
-      'APPROVED',
-      defaultAdminPerms,
-      new Date().toISOString(),
-      new Date().toISOString()
-    ]);
-  }
+  // Tidak ada akun admin hardcode; pendaftar pertama otomatis menjadi ADMIN (APPROVED).
 }
 
 function normalizePhone_(raw) {
@@ -203,7 +187,10 @@ function handleRegister_(body) {
     }
   }
 
-  const isOwner = email === ADMIN_EMAIL_DEFAULT;
+  const hasExistingAdmin = rows.slice(1).some(function(r) {
+    return String(r[3] || '').trim().toUpperCase() === 'ADMIN' && String(r[4] || '').trim().toUpperCase() === 'APPROVED';
+  });
+  const isOwner = !hasExistingAdmin;
   const role = isOwner ? 'ADMIN' : 'STAFF';
   const status = isOwner ? 'APPROVED' : 'PENDING';
   const perms = isOwner
@@ -221,24 +208,53 @@ function handleRegister_(body) {
 function handleApproveUser_(body) {
   const adminEmail = String(body.adminEmail || '').trim().toLowerCase();
   const targetEmail = String(body.targetEmail || '').trim().toLowerCase();
-  const status = String(body.status || 'APPROVED').trim().toUpperCase();
+  const status = body.status ? String(body.status).trim().toUpperCase() : null;
   const role = body.role ? String(body.role).trim().toUpperCase() : null;
+  const demoteSelf = Boolean(body.demoteSelf);
 
   if (!isVerifiedAdmin_(adminEmail)) {
-    return { ok: false, error: 'Hanya Admin terverifikasi yang dapat mengubah status user' };
+    return { ok: false, error: 'Hanya Admin terverifikasi yang dapat mengubah status atau role user' };
   }
 
   const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
   const rows = sh.getDataRange().getValues();
+  let updated = false;
+  const nowIso = new Date().toISOString();
+
   for (let i = 1; i < rows.length; i++) {
-    if (String(rows[i][0] || '').trim().toLowerCase() === targetEmail) {
-      if (role) sh.getRange(i + 1, 4).setValue(role);
-      sh.getRange(i + 1, 5).setValue(status);
-      sh.getRange(i + 1, 8).setValue(new Date().toISOString());
-      return { ok: true };
+    const rowEmail = String(rows[i][0] || '').trim().toLowerCase();
+    if (rowEmail === targetEmail) {
+      const nextRole = role || String(rows[i][3] || 'STAFF').trim().toUpperCase();
+      const nextStatus = status || String(rows[i][4] || 'APPROVED').trim().toUpperCase();
+      sh.getRange(i + 1, 4).setValue(nextRole);
+      sh.getRange(i + 1, 5).setValue(nextStatus);
+      if (nextRole === 'ADMIN') {
+        sh.getRange(i + 1, 6).setValue(JSON.stringify({
+          canEditLogo: true,
+          canCreateWorkbook: true,
+          canEditRules: true
+        }));
+      }
+      sh.getRange(i + 1, 8).setValue(nowIso);
+      updated = true;
     }
   }
-  return { ok: false, error: 'Target user tidak ditemukan' };
+
+  if (!updated) {
+    return { ok: false, error: 'Target user tidak ditemukan' };
+  }
+
+  if (demoteSelf && adminEmail && adminEmail !== targetEmail) {
+    for (let i = 1; i < rows.length; i++) {
+      const rowEmail = String(rows[i][0] || '').trim().toLowerCase();
+      if (rowEmail === adminEmail) {
+        sh.getRange(i + 1, 4).setValue('STAFF');
+        sh.getRange(i + 1, 8).setValue(nowIso);
+      }
+    }
+  }
+
+  return { ok: true };
 }
 
 function handleUpdatePermissions_(body) {
@@ -263,7 +279,6 @@ function handleUpdatePermissions_(body) {
 
 function isVerifiedAdmin_(email) {
   if (!email) return false;
-  if (email === ADMIN_EMAIL_DEFAULT) return true;
   const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
   const rows = sh.getDataRange().getValues();
   for (let i = 1; i < rows.length; i++) {
@@ -276,6 +291,77 @@ function isVerifiedAdmin_(email) {
     }
   }
   return false;
+}
+
+function handleResetPin_(body) {
+  const adminEmail = String(body.adminEmail || '').trim().toLowerCase();
+  const targetEmail = String(body.targetEmail || '').trim().toLowerCase();
+  const newPin = String(body.newPin || '').trim();
+
+  if (!isVerifiedAdmin_(adminEmail)) {
+    return { ok: false, error: 'Hanya Admin terverifikasi yang dapat mereset PIN' };
+  }
+  if (!targetEmail || newPin.length < 4) {
+    return { ok: false, error: 'Email target dan PIN baru (minimal 4 digit) wajib diisi' };
+  }
+
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
+  const rows = sh.getDataRange().getValues();
+  const nowIso = new Date().toISOString();
+
+  for (let i = 1; i < rows.length; i++) {
+    if (String(rows[i][0] || '').trim().toLowerCase() === targetEmail) {
+      sh.getRange(i + 1, 3).setValue(newPin);
+      sh.getRange(i + 1, 8).setValue(nowIso);
+      return { ok: true, targetEmail: targetEmail, updated_at: nowIso };
+    }
+  }
+  return { ok: false, error: 'User target tidak ditemukan di WEB_USERS' };
+}
+
+function resetUserPinFromSheet(emailInput, newPinInput) {
+  ensureCoreSheets_();
+  const email = String(emailInput || '').trim().toLowerCase();
+  const newPin = String(newPinInput || '').trim();
+  if (!email || newPin.length < 4) {
+    throw new Error('Format reset: email wajib diisi dan PIN minimal 4 digit.');
+  }
+
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
+  const rows = sh.getDataRange().getValues();
+  for (let i = 1; i < rows.length; i++) {
+    if (String(rows[i][0] || '').trim().toLowerCase() === email) {
+      sh.getRange(i + 1, 3).setValue(newPin);
+      sh.getRange(i + 1, 8).setValue(new Date().toISOString());
+      return true;
+    }
+  }
+  throw new Error('Email tidak ditemukan pada sheet WEB_USERS: ' + email);
+}
+
+function promptResetUserPin() {
+  const ui = SpreadsheetApp.getUi();
+  const rEmail = ui.prompt('Reset PIN Operator / Admin', 'Masukkan email user yang PIN-nya akan direset:', ui.ButtonSet.OK_CANCEL);
+  if (rEmail.getSelectedButton() !== ui.Button.OK) return;
+  const email = String(rEmail.getResponseText() || '').trim().toLowerCase();
+
+  const rPin = ui.prompt('PIN Baru', 'Masukkan PIN baru (minimal 4 digit) untuk ' + email + ':', ui.ButtonSet.OK_CANCEL);
+  if (rPin.getSelectedButton() !== ui.Button.OK) return;
+  const newPin = String(rPin.getResponseText() || '').trim();
+
+  try {
+    resetUserPinFromSheet(email, newPin);
+    ui.alert('Berhasil', 'PIN untuk ' + email + ' berhasil diperbarui.', ui.ButtonSet.OK);
+  } catch (err) {
+    ui.alert('Gagal Reset PIN', String(err && err.message ? err.message : err), ui.ButtonSet.OK);
+  }
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('WABA COEX Admin')
+    .addItem('Reset PIN Operator / Admin', 'promptResetUserPin')
+    .addToUi();
 }
 
 function handleAddCustomers_(body) {
